@@ -7,7 +7,7 @@ A source-code spellchecker written in Rust. Its English and software-terms lexic
 Prebuilt binaries are attached to each [GitHub Release](https://github.com/Diagonal-HQ/rust-spellchecker/releases). They're available for macOS (Apple silicon) and Linux (x86_64 and arm64, statically linked). Each archive contains the binary, this README, the license files, and `NOTICE.md`.
 
 ```sh
-version=0.1.2
+version=0.1.3
 target=aarch64-apple-darwin   # or x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 archive=diagonal-spellcheck-$version-$target.tar.gz
 base=https://github.com/Diagonal-HQ/rust-spellchecker/releases/download/v$version
@@ -20,7 +20,7 @@ sudo install "diagonal-spellcheck-$version-$target/diagonal-spellcheck" /usr/loc
 Or build from source:
 
 ```sh
-cargo install --locked --git https://github.com/Diagonal-HQ/rust-spellchecker --tag v0.1.2
+cargo install --locked --git https://github.com/Diagonal-HQ/rust-spellchecker --tag v0.1.3
 # or, from a checkout:
 cargo build --release   # target/release/diagonal-spellcheck
 ```
@@ -96,7 +96,7 @@ Lines containing a directive are never checked.
 
 ## Lexicon
 
-[`lexicon/lexicon.txt`](lexicon/lexicon.txt) is the built-in word list, embedded at compile time. It has about 245,800 lower-cased words, copied from the CSpell 10.1.1 dictionaries (English, software terms, TypeScript, Node, npm, PHP, HTML, CSS, fonts, AWS, and others). `@compound<TAB>part` lines list compound-word parts: a trailing `+` marks a part that starts a compound, a leading `+` marks one that ends it, and both mark a middle part. [`lexicon/NOTICE.md`](lexicon/NOTICE.md) carries the source packages' licenses (MIT, except `@cspell/dict-django`, which declares MIT but ships a WTFPL license file; the notices also include the SCOWL notice for `en_US`).
+[`lexicon/lexicon.txt`](lexicon/lexicon.txt) is the built-in word list. `build.rs` turns it into the hash table that the binary embeds. It has about 245,800 lower-cased words, copied from the CSpell 10.1.1 dictionaries (English, software terms, TypeScript, Node, npm, PHP, HTML, CSS, fonts, AWS, and others). `@compound<TAB>part` lines list compound-word parts: a trailing `+` marks a part that starts a compound, a leading `+` marks one that ends it, and both mark a middle part. [`lexicon/NOTICE.md`](lexicon/NOTICE.md) carries the source packages' licenses (MIT, except `@cspell/dict-django`, which declares MIT but ships a WTFPL license file; the notices also include the SCOWL notice for `en_US`).
 
 [`lexicon/SOURCE.md`](lexicon/SOURCE.md) records how the list was extracted and how to rebuild it. CSpell supplies only this word data. The tokenizer, filters, directives, and output are this crate's own.
 

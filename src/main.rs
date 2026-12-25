@@ -3,16 +3,25 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 
 mod config;
+mod lowercase;
+mod prefilter;
+mod word_table;
 use config::Filter;
+use lowercase::LocaleLowercase;
 
-const BUILTIN_LEXICON: &str = include_str!("../lexicon/lexicon.txt");
+/// The words of `lexicon/lexicon.txt`, laid out by `build.rs`.
+static BUILTIN_WORDS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/words.bin"));
+const BUILTIN_COMPOUNDS: &str = include_str!(concat!(env!("OUT_DIR"), "/compounds.txt"));
+
+/// More threads only add CPU time, because opening files contends in the kernel.
+const MAX_WORKERS: usize = 8;
 
 const DIRECTIVE_PREFIX: &str = "spellcheck:";
 
@@ -24,11 +33,33 @@ struct Issue {
     word: String,
 }
 
+#[derive(Default)]
 struct Dictionary {
+    /// The built-in word table, unless `--dictionary` replaces it.
+    builtin: Option<&'static [u8]>,
+    /// Words from files and the config.
     words: HashSet<String>,
     compound_start: HashSet<String>,
     compound_middle: HashSet<String>,
     compound_end: HashSet<String>,
+}
+
+impl Dictionary {
+    fn builtin() -> Self {
+        let mut dictionary = parse_dictionary(BUILTIN_COMPOUNDS);
+        dictionary.builtin = Some(BUILTIN_WORDS);
+        dictionary
+    }
+
+    fn contains(&self, word: &str) -> bool {
+        self.contains_bytes(word.as_bytes())
+    }
+
+    fn contains_bytes(&self, word: &[u8]) -> bool {
+        self.builtin
+            .is_some_and(|table| word_table::contains(table, word))
+            || std::str::from_utf8(word).is_ok_and(|word| self.words.contains(word))
+    }
 }
 
 fn json_escape(value: &str) -> String {
@@ -53,12 +84,7 @@ fn read_word_file(path: &Path) -> Result<String, String> {
 }
 
 fn parse_dictionary(content: &str) -> Dictionary {
-    let mut dictionary = Dictionary {
-        words: HashSet::new(),
-        compound_start: HashSet::new(),
-        compound_middle: HashSet::new(),
-        compound_end: HashSet::new(),
-    };
+    let mut dictionary = Dictionary::default();
     add_words(&mut dictionary, content);
     dictionary
 }
@@ -117,25 +143,6 @@ fn parse_directive_words(line: &str) -> Vec<String> {
         .collect()
 }
 
-trait LocaleLowercase {
-    fn to_locale_lowercase(&self) -> String;
-}
-
-impl LocaleLowercase for str {
-    fn to_locale_lowercase(&self) -> String {
-        self.chars()
-            .flat_map(char::to_lowercase)
-            .map(|character| {
-                if matches!(character, '’' | '`') {
-                    '\''
-                } else {
-                    character
-                }
-            })
-            .collect()
-    }
-}
-
 fn is_compound(word: &str, dictionary: &Dictionary) -> bool {
     fn finish(rest: &str, dictionary: &Dictionary) -> bool {
         if dictionary.compound_end.contains(rest) {
@@ -161,16 +168,16 @@ fn is_compound(word: &str, dictionary: &Dictionary) -> bool {
 
 fn is_accepted(word: &str, dictionary: &Dictionary, local_words: &HashSet<String>) -> bool {
     let normalized = word.to_locale_lowercase();
-    dictionary.words.contains(&normalized)
+    dictionary.contains(&normalized)
         || local_words.contains(&normalized)
         || is_compound(&normalized, dictionary)
         || normalized
             .strip_suffix("'s")
-            .is_some_and(|base| dictionary.words.contains(base) || local_words.contains(base))
+            .is_some_and(|base| dictionary.contains(base) || local_words.contains(base))
         || {
             let trimmed = normalized.trim_matches(['.', '-', '+', '_', '\'', '`']);
             trimmed != normalized
-                && (dictionary.words.contains(trimmed)
+                && (dictionary.contains(trimmed)
                     || local_words.contains(trimmed)
                     || is_compound(trimmed, dictionary))
         }
@@ -530,6 +537,40 @@ fn scan_file(input: &Input, dictionary: &Dictionary) -> Result<Vec<Issue>, Strin
 }
 
 fn scan_text(path: &Path, content: &str, dictionary: &Dictionary) -> Vec<Issue> {
+    scan_suspect_lines(path, content, dictionary)
+        .unwrap_or_else(|| scan_with_directives(path, content, dictionary))
+}
+
+/// Scans only the lines that can hold a finding. Returns `None` when the file has a directive.
+fn scan_suspect_lines(path: &Path, content: &str, dictionary: &Dictionary) -> Option<Vec<Issue>> {
+    let no_local_words = HashSet::new();
+    let mut issues = Vec::new();
+    let mut row = 1;
+    let mut counted = 0;
+    let mut from = 0;
+    loop {
+        let suspect = match prefilter::next(content, from, dictionary) {
+            prefilter::Next::Suspect(byte) => byte,
+            prefilter::Next::Directive => return None,
+            prefilter::Next::End => return Some(issues),
+        };
+        let start = content[..suspect].rfind('\n').map_or(0, |byte| byte + 1);
+        let end = content[suspect..]
+            .find('\n')
+            .map_or(content.len(), |length| suspect + length);
+        let line = &content[start..end];
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if has_directive(&line.to_lowercase(), "") {
+            return None;
+        }
+        row += content[counted..start].matches('\n').count();
+        counted = start;
+        scan_line(path, row, line, dictionary, &no_local_words, &mut issues);
+        from = end;
+    }
+}
+
+fn scan_with_directives(path: &Path, content: &str, dictionary: &Dictionary) -> Vec<Issue> {
     let lines: Vec<&str> = content.lines().collect();
     let mut local_words = HashSet::new();
     for line in &lines {
@@ -540,6 +581,10 @@ fn scan_text(path: &Path, content: &str, dictionary: &Dictionary) -> Vec<Issue> 
     let mut disabled_block = false;
     let mut disable_next_line = false;
     for (index, line) in lines.iter().enumerate() {
+        if matches!(prefilter::next(line, 0, dictionary), prefilter::Next::End) {
+            disable_next_line = false;
+            continue;
+        }
         let lowercase = line.to_lowercase();
         let is_directive_line = has_directive(&lowercase, "");
         let disabled_for_line = disabled_block || disable_next_line;
@@ -563,73 +608,79 @@ fn scan_text(path: &Path, content: &str, dictionary: &Dictionary) -> Vec<Issue> 
             continue;
         }
 
-        let mut ignored_ranges = url_ranges(line);
-        ignored_ranges.extend(email_ranges(line));
-        ignored_ranges.extend(base64_ranges(line));
-        if path.extension().is_some_and(|extension| extension == "md") {
-            ignored_ranges.extend(markdown_link_ranges(line));
+        scan_line(path, index + 1, line, dictionary, &local_words, &mut issues);
+    }
+    issues
+}
+
+fn scan_line(
+    path: &Path,
+    row: usize,
+    line: &str,
+    dictionary: &Dictionary,
+    local_words: &HashSet<String>,
+    issues: &mut Vec<Issue>,
+) {
+    let mut ignored_ranges = url_ranges(line);
+    ignored_ranges.extend(email_ranges(line));
+    ignored_ranges.extend(base64_ranges(line));
+    if path.extension().is_some_and(|extension| extension == "md") {
+        ignored_ranges.extend(markdown_link_ranges(line));
+    }
+    for (possible_byte, possible_word) in possible_words(line) {
+        if ignored_ranges.iter().any(|(start, end)| {
+            possible_byte < *end && possible_byte + possible_word.len() > *start
+        }) {
+            continue;
         }
-        for (possible_byte, possible_word) in possible_words(line) {
-            if ignored_ranges.iter().any(|(start, end)| {
-                possible_byte < *end && possible_byte + possible_word.len() > *start
-            }) {
-                continue;
-            }
-            let (possible_byte, possible_word) = remove_escape_prefix(
+        let (possible_byte, possible_word) =
+            remove_escape_prefix(line, possible_byte, &possible_word, dictionary, local_words);
+        let possible_core = possible_word.trim_matches(['\'', '’', '`', '.', '+', '-', '_']);
+        if possible_word.is_empty()
+            || is_ascii_alphabet_sequence(possible_core)
+            || is_hex_sequence(possible_core)
+            || is_css_hex(line, possible_byte, possible_core)
+            || is_random_string(possible_core)
+            || is_date_format_string(possible_core)
+            || is_accepted(&possible_word, dictionary, local_words)
+            || all_caps_base_with_suffix(possible_core, dictionary, local_words).is_some()
+        {
+            continue;
+        }
+        for (inner_byte, inner_word) in raw_words(&possible_word) {
+            let inner_byte = possible_byte + inner_byte;
+            if escaped_contraction_is_accepted(
                 line,
-                possible_byte,
-                &possible_word,
+                inner_byte,
+                &inner_word,
                 dictionary,
-                &local_words,
-            );
-            let possible_core = possible_word.trim_matches(['\'', '’', '`', '.', '+', '-', '_']);
-            if possible_word.is_empty()
-                || is_ascii_alphabet_sequence(possible_core)
-                || is_hex_sequence(possible_core)
-                || is_css_hex(line, possible_byte, possible_core)
-                || is_random_string(possible_core)
-                || is_date_format_string(possible_core)
-                || is_accepted(&possible_word, dictionary, &local_words)
-                || all_caps_base_with_suffix(possible_core, dictionary, &local_words).is_some()
+                local_words,
+            ) || is_accepted(&inner_word, dictionary, local_words)
             {
                 continue;
             }
-            for (inner_byte, inner_word) in raw_words(&possible_word) {
-                let inner_byte = possible_byte + inner_byte;
-                if escaped_contraction_is_accepted(
-                    line,
-                    inner_byte,
-                    &inner_word,
-                    dictionary,
-                    &local_words,
-                ) || is_accepted(&inner_word, dictionary, &local_words)
-                {
-                    continue;
-                }
-                let mut quote_offset = 0;
-                for quote_part in inner_word.split_inclusive(['\'', '’', '`']) {
-                    let part_byte = inner_byte + quote_offset;
-                    quote_offset += quote_part.len();
-                    let quote_part = quote_part.trim_end_matches(['\'', '’', '`']);
-                    for (byte, word) in camel_parts(quote_part, part_byte) {
-                        if word.chars().count() < 4
-                            || is_repeating(&word)
-                            || is_accepted(&word, dictionary, &local_words)
-                        {
-                            continue;
-                        }
-                        issues.push(Issue {
-                            path: path.to_string_lossy().replace('\\', "/"),
-                            row: index + 1,
-                            col: byte_to_column(line, byte),
-                            word,
-                        });
+            let mut quote_offset = 0;
+            for quote_part in inner_word.split_inclusive(['\'', '’', '`']) {
+                let part_byte = inner_byte + quote_offset;
+                quote_offset += quote_part.len();
+                let quote_part = quote_part.trim_end_matches(['\'', '’', '`']);
+                for (byte, word) in camel_parts(quote_part, part_byte) {
+                    if word.chars().count() < 4
+                        || is_repeating(&word)
+                        || is_accepted(&word, dictionary, local_words)
+                    {
+                        continue;
                     }
+                    issues.push(Issue {
+                        path: path.to_string_lossy().replace('\\', "/"),
+                        row,
+                        col: byte_to_column(line, byte),
+                        word,
+                    });
                 }
             }
         }
     }
-    issues
 }
 
 fn usage() -> &'static str {
@@ -638,42 +689,60 @@ fn usage() -> &'static str {
 
 fn walk(directory: &Path, filter: &Arc<Filter>, inputs: &mut Vec<Input>) -> Result<(), String> {
     let entry_filter = Arc::clone(filter);
-    let walker = WalkBuilder::new(directory)
+    let mut builder = WalkBuilder::new(directory);
+    builder
+        .threads(worker_count())
         .require_git(false)
         .filter_entry(move |entry| {
             let is_dir = entry
                 .file_type()
                 .is_some_and(|file_type| file_type.is_dir());
             entry.depth() == 0 || !entry_filter.is_excluded(entry.path(), is_dir)
+        });
+    let (sender, receiver) = mpsc::channel();
+    builder.build_parallel().run(|| {
+        let sender = sender.clone();
+        Box::new(move |entry| {
+            let found = match entry {
+                Ok(entry)
+                    if entry
+                        .file_type()
+                        .is_some_and(|file_type| file_type.is_file())
+                        && filter.selects_file(entry.path()) =>
+                {
+                    let path = entry.into_path();
+                    Ok(path
+                        .strip_prefix("./")
+                        .map_or_else(|_| path.clone(), Path::to_path_buf))
+                }
+                Ok(_) => return WalkState::Continue,
+                Err(error) => Err(format!("could not walk {}: {error}", directory.display())),
+            };
+            sender.send(found).expect("the receiver outlives the walk");
+            WalkState::Continue
         })
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .build();
-    for entry in walker {
-        let entry =
-            entry.map_err(|error| format!("could not walk {}: {error}", directory.display()))?;
-        if entry
-            .file_type()
-            .is_some_and(|file_type| file_type.is_file())
-            && filter.selects_file(entry.path())
-        {
-            let path = entry.into_path();
-            inputs.push(Input {
-                path: path
-                    .strip_prefix("./")
-                    .map_or_else(|_| path.clone(), Path::to_path_buf),
-                discovered: true,
-            });
-        }
-    }
+    });
+    drop(sender);
+    let mut paths = receiver.into_iter().collect::<Result<Vec<_>, _>>()?;
+    // `Path` compares component by component, so files sort by name within each directory.
+    paths.sort_unstable();
+    inputs.extend(paths.into_iter().map(|path| Input {
+        path,
+        discovered: true,
+    }));
     Ok(())
+}
+
+fn worker_count() -> usize {
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
 }
 
 /// Scans `inputs` in parallel and returns each file's issues in input order, or the first
 /// error in input order.
 fn scan_all(inputs: &[Input], dictionary: &Dictionary) -> Result<Vec<Vec<Issue>>, String> {
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(inputs.len().max(1));
+    let workers = worker_count().min(inputs.len().max(1));
     let next = AtomicUsize::new(0);
     // Set on the first error so workers stop claiming files. Files are claimed in order, so
     // every file before a failing one has been claimed and finishes, and the earliest error
@@ -828,9 +897,9 @@ fn run() -> Result<i32, String> {
 
     let mut dictionary = match dictionary {
         Some(path) => parse_dictionary(&read_word_file(&path)?),
-        None => parse_dictionary(BUILTIN_LEXICON),
+        None => Dictionary::builtin(),
     };
-    if dictionary.words.is_empty() {
+    if dictionary.builtin.is_none() && dictionary.words.is_empty() {
         return Err("dictionary contains no accepted words".into());
     }
     if let Some(loaded) = &loaded {
@@ -939,6 +1008,7 @@ mod tests {
 
     fn test_dictionary() -> Dictionary {
         Dictionary {
+            builtin: None,
             words: ["hello", "world", "don't", "invoice", "total", "café"]
                 .into_iter()
                 .map(str::to_owned)
@@ -1083,6 +1153,88 @@ mod tests {
     }
 
     #[test]
+    fn suspect_line_scan_matches_the_full_scan() {
+        // Every pair of fragments, so words meet each kind of boundary.
+        let fragments = [
+            "hello",
+            "recieve",
+            "helloWorld",
+            "helloRecieve",
+            "HELLOWorld",
+            "don't",
+            "don'tt",
+            "don’t",
+            "'hello'",
+            "\\nhello",
+            "\\nrecieve",
+            "\\don\\'t",
+            "café",
+            "\u{212a}elvin",
+            "ratelimitreset",
+            "https://recieve.test",
+            "a@recieve.test",
+            "#adface",
+            "deadbeef1",
+            "INVOICEs",
+            "zzzz",
+            "—",
+            "😀",
+            "_",
+            ".",
+            " ",
+            "\n",
+            "\r\n",
+            "spellcheck",
+            "spellcheck:ignore recieve",
+            "SpellCheck:disable-next-line",
+            "](recieve)",
+        ];
+        let dictionary = test_dictionary();
+        let path = Path::new("sample.md");
+        for first in fragments {
+            for second in fragments {
+                for third in ["", " ", "\n", "recieve"] {
+                    let text = format!("{first}{second}{third}mispeling\n{second}{first}");
+                    assert_eq!(
+                        scan_text(path, &text, &dictionary),
+                        scan_with_directives(path, &text, &dictionary),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walked_files_are_sorted_by_name_within_each_directory() {
+        let directory = env::temp_dir().join(format!("walk-order-{}", std::process::id()));
+        for name in ["b/z.md", "b/a.md", "b.md", "a-b/x.md", "a/x.md", "c.md"] {
+            let path = directory.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "hello\n").unwrap();
+        }
+        let filter = Arc::new(Filter::new(&directory, &[], None).unwrap());
+        let mut inputs = Vec::new();
+        walk(&directory, &filter, &mut inputs).unwrap();
+        let names: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                input
+                    .path
+                    .strip_prefix(&directory)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            })
+            .collect();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            names,
+            ["a/x.md", "a-b/x.md", "b/a.md", "b/z.md", "b.md", "c.md"]
+        );
+    }
+
+    #[test]
     fn block_directives_disable_until_enabled() {
         let issues = scan_text(
             Path::new("sample.md"),
@@ -1100,7 +1252,7 @@ mod tests {
 
     #[test]
     fn builtin_lexicon_accepts_english_and_coding_compounds() {
-        let dictionary = parse_dictionary(BUILTIN_LEXICON);
+        let dictionary = Dictionary::builtin();
         for word in ["receive", "definitely", "javascript", "typescript"] {
             assert!(is_accepted(word, &dictionary, &HashSet::new()), "{word}");
         }
